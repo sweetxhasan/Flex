@@ -1,26 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SO Decryptor Pro v3
-- .rodata section ONLY (per requirement)
-- Auto-decrypt strings (XOR single/repeating, base64, hex chain)
-- Unicorn emulation of decrypt functions
-- Edit .rodata string → rebuild .so → download
-- Premium mobile-first UI
+SO Decryptor Pro v4 — Stripped Binary URL Hunter
+Auto-detects decrypt routine via xref analysis (no symbols needed),
+runs via Unicorn, extracts URLs, supports XOR re-encrypt + patch.
 """
 
-import os, sys, re, json, base64, math, subprocess
+import os, sys, re, json, base64, math, subprocess, tempfile
 from pathlib import Path
 
 from flask import Flask, request, jsonify, send_file, Response
 from flask_cors import CORS
 
-# ============ CONFIG ============
+# ================= CONFIG =================
 HOST = os.environ.get("SD_HOST", "0.0.0.0")
 PORT = int(os.environ.get("SD_PORT", "8080"))
 AUTH_TOKEN = os.environ.get("SD_TOKEN", "")
 MAX_MB = int(os.environ.get("SD_MAX_MB", "128"))
-WORK = Path(os.environ.get("SD_WORK", str(Path.home() / "so_decryptor_v3")))
+WORK = Path(os.environ.get("SD_WORK", str(Path.home() / "so_decryptor_v4")))
 UPLOADS = WORK / "uploads"
 OUTPUTS = WORK / "outputs"
 for d in (UPLOADS, OUTPUTS):
@@ -30,7 +27,12 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_MB * 1024 * 1024
 CORS(app)
 
-# ============ UTILS ============
+# In-memory cache of found URLs per file
+URL_CACHE = {}
+
+URL_RE = re.compile(r'https?://[^\s"\'<>\\]+')
+
+# ================= UTILS =================
 def run_cmd(cmd, timeout=60):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="ignore")
@@ -56,7 +58,20 @@ def safe_name(name):
         return None
     return name
 
-# ============ .rodata EXTRACTION ============
+def auth_ok():
+    if not AUTH_TOKEN: return True
+    tok = request.headers.get("X-Token") or request.args.get("token")
+    return tok == AUTH_TOKEN
+
+def find_file(name):
+    name = safe_name(name)
+    if not name: return None
+    for d in (OUTPUTS, UPLOADS):
+        f = d / name
+        if f.exists() and f.is_file(): return f
+    return None
+
+# ================= ELF / RODATA =================
 def get_rodata_info(so_path):
     from elftools.elf.elffile import ELFFile
     with open(so_path, "rb") as f:
@@ -64,302 +79,563 @@ def get_rodata_info(so_path):
         sec = None
         for cand in [".rodata", ".rodata.str1.1", ".rodata.str1.4", ".rodata.str1.8"]:
             s = elf.get_section_by_name(cand)
-            if s:
-                sec = s
-                break
+            if s: sec = s; break
         if not sec:
             for s in elf.iter_sections():
                 if s.name.startswith(".rodata"):
-                    sec = s
-                    break
+                    sec = s; break
         if not sec:
-            raise ValueError("No .rodata section found in this file")
+            raise ValueError("no .rodata section")
         return {
-            "section_name": sec.name,
-            "file_offset": sec["sh_offset"],
-            "size": sec["sh_size"],
+            "name": sec.name,
             "vaddr": sec["sh_addr"],
+            "size": sec["sh_size"],
+            "file_offset": sec["sh_offset"],
             "data": sec.data(),
         }
 
-def extract_strings(rodata_data, file_offset, min_len=4):
-    strings = []
-    n = len(rodata_data)
-    i = 0
-    while i < n:
-        if 32 <= rodata_data[i] < 127:
-            start = i
-            while i < n and 32 <= rodata_data[i] < 127:
-                i += 1
-            length = i - start
-            if length >= min_len:
-                text = rodata_data[start:i].decode("latin1")
-                has_null = (i < n and rodata_data[i] == 0)
-                # expansion room = consecutive null bytes after string
-                room = 0
-                pos = i
-                while pos < n and rodata_data[pos] == 0:
-                    room += 1
-                    pos += 1
-                max_length = length + room - 1 if room > 0 else length - 1
-                strings.append({
-                    "section_offset": start,
-                    "file_offset": file_offset + start,
-                    "length": length,
-                    "max_length": max(0, max_length),
-                    "has_null": has_null,
-                    "text": text,
-                })
-        else:
-            i += 1
-    return strings
-
-# ============ PATCHING ============
-def patch_string(so_path, file_offset, old_len, has_null, new_bytes, out_path):
-    data = bytearray(Path(so_path).read_bytes())
-    end_pos = file_offset + len(new_bytes)
-    if end_pos > len(data):
-        raise ValueError("new bytes exceed file size")
-    data[file_offset:end_pos] = new_bytes
-    if len(new_bytes) < old_len:
-        data[end_pos:file_offset + old_len] = b"\x00" * (old_len - len(new_bytes))
-    if has_null and end_pos < len(data):
-        data[end_pos] = 0
-    Path(out_path).write_bytes(data)
-    return True
-
-# ============ AUTO-CRACK ============
-def xor_single(data):
-    res = []
-    for k in range(1, 256):
-        dec = bytes(b ^ k for b in data)
-        p = sum(1 for b in dec if 32 <= b < 127) / len(dec)
-        if p > 0.85:
-            text = dec.decode("latin1")
-            score = p * 100
-            if re.search(r"https?://", text): score += 100
-            if re.search(r"(?i)(url|api|token|key)", text): score += 50
-            res.append({"key_hex": f"{k:02x}", "score": round(score, 1), "text": text[:300]})
-    res.sort(key=lambda x: -x["score"])
-    return res[:5]
-
-def xor_repeat(data):
-    res = []
-    for klen in range(2, min(9, max(3, len(data) // 2))):
-        key = []
-        for i in range(klen):
-            col = data[i::klen]
-            best = None
-            for kb in range(256):
-                dec = bytes(b ^ kb for b in col)
-                p = sum(1 for b in dec if 32 <= b < 127) / len(dec)
-                if best is None or p > best[1]:
-                    best = (kb, p)
-            if best: key.append(best[0])
-        kb_bytes = bytes(key)
-        dec = bytes(data[i] ^ kb_bytes[i % klen] for i in range(len(data)))
-        p = sum(1 for b in dec if 32 <= b < 127) / len(dec)
-        if p > 0.9:
-            text = dec.decode("latin1")
-            score = p * 100
-            if re.search(r"https?://", text): score += 100
-            res.append({"key_hex": kb_bytes.hex(), "key_repr": repr(kb_bytes),
-                        "score": round(score, 1), "text": text[:300]})
-    res.sort(key=lambda x: -x["score"])
-    return res[:5]
-
-def try_b64(s):
-    try:
-        padded = s + "=" * (-len(s) % 4)
-        raw = base64.b64decode(padded, validate=True)
-        if len(raw) >= 4:
-            return {"decoded_len": len(raw),
-                    "text": raw.decode("utf-8", "replace")[:300],
-                    "raw": raw}
-    except Exception:
-        pass
+def vaddr_to_section_offset(rodata, vaddr):
+    """Convert absolute vaddr to section-relative offset."""
+    off = vaddr - rodata["vaddr"]
+    if 0 <= off < rodata["size"]:
+        return off
     return None
 
-def auto_crack(s):
-    out = {"input_preview": s[:120], "input_len": len(s), "candidates": []}
+def read_rodata_at(rodata, vaddr, max_len=2048):
+    """Read bytes from .rodata at given vaddr, up to null or max_len."""
+    off = vaddr_to_section_offset(rodata, vaddr)
+    if off is None:
+        return None
+    data = rodata["data"][off:off + max_len]
+    z = data.find(b"\x00")
+    return data[:z] if z != -1 else data
 
-    # hex chain
-    if re.fullmatch(r"[0-9a-fA-F]+", s) and len(s) % 2 == 0 and len(s) >= 8:
-        try:
-            raw = bytes.fromhex(s)
-            out["candidates"].append({"method": "hex_decode", "score": 95,
-                                     "text": raw.decode("latin1", "replace")[:300]})
-            for r in xor_single(raw)[:2]:
-                out["candidates"].append({"method": f"hex+xor_{r['key_hex']}",
-                                         "score": r["score"], "text": r["text"]})
-        except Exception:
-            pass
+def read_cstr_at(rodata, vaddr, max_len=4096):
+    """Read null-terminated string starting at vaddr (may include non-printable)."""
+    off = vaddr_to_section_offset(rodata, vaddr)
+    if off is None:
+        return None
+    data = rodata["data"][off:off + max_len]
+    z = data.find(b"\x00")
+    return data[:z] if z != -1 else data
 
-    # base64 chain
-    b = try_b64(s)
-    if b:
-        out["candidates"].append({"method": "base64", "score": 90, "text": b["text"]})
-        try:
-            for r in xor_single(b["raw"])[:2]:
-                out["candidates"].append({"method": f"b64+xor_{r['key_hex']}",
-                                         "score": r["score"], "text": r["text"]})
-        except Exception:
-            pass
-
-    # xor on raw
-    raw = s.encode("latin1", "ignore")
-    if len(raw) >= 4:
-        for r in xor_single(raw)[:3]:
-            out["candidates"].append({"method": f"xor_{r['key_hex']}",
-                                     "score": r["score"], "text": r["text"]})
-        for r in xor_repeat(raw)[:3]:
-            out["candidates"].append({"method": f"xor_rep_{r['key_hex']}",
-                                     "score": r["score"], "text": r["text"]})
-
-    out["candidates"].sort(key=lambda x: -x["score"])
-    out["candidates"] = out["candidates"][:12]
-    return out
-
-# ============ OBJDUMP / FUNCTIONS ============
-def get_disasm(so_path):
-    for tool in ("llvm-objdump", "objdump"):
-        rc, out, _ = run_cmd([tool, "-d", "--no-show-raw-insn", str(so_path)], timeout=120)
+# ================= DISASM =================
+def get_disasm(so_path, arch):
+    """Return disasm text with address-resolved forms."""
+    if arch in ("arm64", "arm"):
+        # llvm-objdump shows adrp+add well
+        rc, out, _ = run_cmd(["llvm-objdump", "-d", "--no-show-raw-insn", str(so_path)], timeout=120)
         if rc == 0 and out:
             return out
-    return ""
+        rc, out, _ = run_cmd(["objdump", "-d", str(so_path)], timeout=120)
+        return out if rc == 0 else ""
+    else:
+        # GNU objdump for x86_64 shows `# resolved` comments
+        rc, out, _ = run_cmd(["objdump", "-d", "-M", "intel", str(so_path)], timeout=120)
+        if rc == 0 and out:
+            return out
+        rc, out, _ = run_cmd(["llvm-objdump", "-d", "--no-show-raw-insn", str(so_path)], timeout=120)
+        return out if rc == 0 else ""
 
-def find_decrypt_functions(so_path):
-    dis = get_disasm(so_path)
-    hits, seen = [], set()
-    cur = None
-    for line in dis.splitlines():
-        m = re.match(r"^[0-9a-f]+ <([^>]+)>:", line)
-        if m: cur = m.group(1)
-        if re.search(r"(?i)(decrypt|decode|unxor|aes|cipher|unmask|unpack|base64)", line) or \
-           re.search(r"(?i)(decrypt|decode|unxor|aes)", cur or ""):
-            if cur and cur not in seen:
-                hits.append(cur); seen.add(cur)
-    return hits[:50]
+def find_rodata_xrefs(disasm, arch, rodata):
+    """
+    Find code locations that load a .rodata address into a register,
+    then find the next `bl`/`call` after them.
 
-# ============ UNICORN ============
-def emulate_decrypt(so_path, func_name, input_bytes):
+    Returns list of:
+      {rodata_addr, func_addr, insn_addr, reg, raw_line}
+    """
+    refs = []
+    rodata_lo = rodata["vaddr"]
+    rodata_hi = rodata["vaddr"] + rodata["size"]
+    lines = disasm.splitlines()
+
+    if arch in ("arm64", "arm"):
+        adrp_regs = {}  # reg -> page address
+        cur_insn_addr = None
+        for i, line in enumerate(lines):
+            m_addr = re.match(r'^\s*([0-9a-f]+):', line)
+            if not m_addr:
+                continue
+            cur_insn_addr = int(m_addr.group(1), 16)
+
+            # adrp reg, 0xNNN or adrp reg, #0xNNN
+            m_adrp = re.search(r'adrp\s+(x\d+),\s*#?0x([0-9a-f]+)', line)
+            if m_adrp:
+                adrp_regs[m_adrp.group(1)] = int(m_adrp.group(2), 16)
+                continue
+
+            # add reg, reg, #0xNNN
+            m_add = re.search(r'\badd\s+(x\d+),\s+(x\d+),\s*#?0x([0-9a-f]+)', line)
+            if m_add:
+                dst, src, offset = m_add.group(1), m_add.group(2), int(m_add.group(3), 16)
+                if src in adrp_regs:
+                    target = adrp_regs[src] + offset
+                    if rodata_lo <= target < rodata_hi:
+                        # Find next bl within next 15 insns
+                        func_addr = _find_next_bl(lines, i, 15)
+                        refs.append({
+                            "rodata_addr": target,
+                            "func_addr": func_addr,
+                            "insn_addr": cur_insn_addr,
+                            "reg": dst,
+                            "raw_line": line.strip(),
+                        })
+                    adrp_regs.pop(src, None)
+                continue
+
+            # Clear state on other reg writes (simplified)
+            m_mov = re.search(r'\b(mov|ldr|ldp|str|stp|bl|b|cbz|cbnz|ret)\b', line)
+            if m_mov:
+                op = m_mov.group(1)
+                if op in ("bl", "b", "cbz", "cbnz", "ret"):
+                    adrp_regs.clear()
+                elif op in ("mov", "ldr"):
+                    # could be writing a tracked reg, be conservative
+                    pass
+                continue
+
+    elif arch in ("x86_64", "x86"):
+        for i, line in enumerate(lines):
+            # lea reg, [rip + 0xNNN]  # resolved_addr
+            m = re.search(r'lea\s+(\w+),\s*\[rip\s*[+-]\s*0x[0-9a-f]+\]\s*#\s*([0-9a-f]+)', line)
+            if m:
+                target = int(m.group(2), 16)
+                if rodata_lo <= target < rodata_hi:
+                    func_addr = _find_next_call(lines, i, 15)
+                    m_addr = re.match(r'^\s*([0-9a-f]+):', line)
+                    refs.append({
+                        "rodata_addr": target,
+                        "func_addr": func_addr,
+                        "insn_addr": int(m_addr.group(1), 16) if m_addr else 0,
+                        "reg": m.group(1),
+                        "raw_line": line.strip(),
+                    })
+            # Also direct: lea reg, [0xNNN]  # resolved
+            m2 = re.search(r'lea\s+(\w+),\s*\[0x[0-9a-f]+\]\s*#\s*([0-9a-f]+)', line)
+            if m2:
+                target = int(m2.group(2), 16)
+                if rodata_lo <= target < rodata_hi:
+                    func_addr = _find_next_call(lines, i, 15)
+                    m_addr = re.match(r'^\s*([0-9a-f]+):', line)
+                    refs.append({
+                        "rodata_addr": target,
+                        "func_addr": func_addr,
+                        "insn_addr": int(m_addr.group(1), 16) if m_addr else 0,
+                        "reg": m2.group(1),
+                        "raw_line": line.strip(),
+                    })
+
+    return refs
+
+def _find_next_bl(lines, start_idx, max_lookahead=15):
+    """Find next `bl 0xNNN` after start_idx."""
+    for j in range(start_idx + 1, min(start_idx + max_lookahead, len(lines))):
+        m = re.search(r'\bbl\s+0x([0-9a-f]+)', lines[j])
+        if m:
+            return int(m.group(1), 16)
+    return None
+
+def _find_next_call(lines, start_idx, max_lookahead=15):
+    """Find next `call 0xNNN` or `call ...<addr>` after start_idx."""
+    for j in range(start_idx + 1, min(start_idx + max_lookahead, len(lines))):
+        m = re.search(r'\bcall\s+([0-9a-f]+)', lines[j])
+        if m:
+            return int(m.group(1), 16)
+        m = re.search(r'\bcall\s+\S*\s*<[^>]*\+0x([0-9a-f]+)>', lines[j])
+        if m:
+            # could be plt call — skip
+            continue
+    return None
+
+# ================= UNICORN EMULATION =================
+def _uc_setup(arch):
+    """Return (Uc arch/mode, regs list, sp reg, ret reg, ptr_width, hook consts)."""
+    from unicorn import UC_HOOK_CODE
+    if arch == "arm64":
+        from unicorn import UC_ARCH_ARM64, UC_MODE_ARM
+        from unicorn.arm64_const import (UC_ARM64_REG_X0, UC_ARM64_REG_X1,
+            UC_ARM64_REG_X2, UC_ARM64_REG_X3, UC_ARM64_REG_SP)
+        return (UC_ARCH_ARM64, UC_MODE_ARM,
+                [UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3],
+                UC_ARM64_REG_SP, UC_ARM64_REG_X0, 8, UC_HOOK_CODE)
+    if arch == "arm":
+        from unicorn import UC_ARCH_ARM, UC_MODE_ARM
+        from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R1,
+            UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP)
+        return (UC_ARCH_ARM, UC_MODE_ARM,
+                [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3],
+                UC_ARM_REG_SP, UC_ARM_REG_R0, 4, UC_HOOK_CODE)
+    if arch == "x86_64":
+        from unicorn import UC_ARCH_X86, UC_MODE_64
+        from unicorn.x86_const import (UC_X86_REG_RDI, UC_X86_REG_RSI,
+            UC_X86_REG_RDX, UC_X86_REG_RCX, UC_X86_REG_RSP, UC_X86_REG_RAX)
+        return (UC_ARCH_X86, UC_MODE_64,
+                [UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX],
+                UC_X86_REG_RSP, UC_X86_REG_RAX, 8, UC_HOOK_CODE)
+    if arch == "x86":
+        from unicorn import UC_ARCH_X86, UC_MODE_32
+        from unicorn.x86_const import (UC_X86_REG_EDI, UC_X86_REG_ESI,
+            UC_X86_REG_EDX, UC_X86_REG_ECX, UC_X86_REG_ESP, UC_X86_REG_EAX)
+        return (UC_ARCH_X86, UC_MODE_32,
+                [UC_X86_REG_EDI, UC_X86_REG_ESI, UC_X86_REG_EDX, UC_X86_REG_ECX],
+                UC_X86_REG_ESP, UC_X86_REG_EAX, 4, UC_HOOK_CODE)
+    raise ValueError(f"unsupported arch: {arch}")
+
+def emulate_function_multi(so_path, func_addr, rodata, x0_vaddr, patterns=None):
+    """
+    Emulate function at func_addr with x0 = x0_vaddr, try multiple arg patterns.
+    Returns list of results with all outputs.
+    """
     try:
-        from unicorn import Uc, UC_ARCH_ARM64, UC_ARCH_ARM, UC_ARCH_X86, \
-            UC_MODE_ARM, UC_MODE_64, UC_MODE_32, UC_HOOK_CODE, UcError
-        from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_SP
-        from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_SP
-        from unicorn.x86_const import UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RSP, UC_X86_REG_RAX
-    except ImportError:
-        return {"ok": False, "error": "pip install unicorn"}
-    try:
+        from unicorn import Uc, UcError
+        from unicorn import UC_HOOK_CODE, UC_ARCH_ARM64, UC_ARCH_ARM, UC_ARCH_X86, \
+            UC_MODE_ARM, UC_MODE_64, UC_MODE_32
         from elftools.elf.elffile import ELFFile
-    except ImportError:
-        return {"ok": False, "error": "pip install pyelftools"}
+    except ImportError as e:
+        return [{"ok": False, "error": f"missing: {e}"}]
 
     arch = get_arch(so_path)
+    try:
+        uc_arch, uc_mode, regs_x, sp_reg, ret_reg, ptr_w, hook_const = _uc_setup(arch)
+    except Exception as e:
+        return [{"ok": False, "error": str(e)}]
+
     with open(so_path, "rb") as f:
         elf = ELFFile(f)
-        base = 0x1000000
-        segs = []
+        segments = []
         for seg in elf.iter_segments():
             if seg["p_type"] == "PT_LOAD":
-                segs.append((seg["p_vaddr"], seg["p_memsz"], seg.data()))
-        symtab = elf.get_section_by_name(".symtab")
-        func_addr = None
-        if symtab:
-            for sym in symtab.iter_symbols():
-                if sym.name == func_name:
-                    func_addr = sym["st_value"]; break
-        if func_addr is None:
-            return {"ok": False, "error": f"symbol '{func_name}' not found"}
+                segments.append((seg["p_vaddr"], seg["p_memsz"], seg.data()))
 
-        if arch == "arm64":
-            mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-            sp, a0, a1, ret = UC_ARM64_REG_SP, UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X0
-        elif arch == "arm":
-            mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
-            sp, a0, a1, ret = UC_ARM_REG_SP, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R0
-        elif arch == "x86_64":
-            mu = Uc(UC_ARCH_X86, UC_MODE_64)
-            sp, a0, a1, ret = UC_X86_REG_RSP, UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RAX
-        elif arch == "x86":
-            mu = Uc(UC_ARCH_X86, UC_MODE_32)
-            sp, a0, a1, ret = UC_X86_REG_RSP, UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RAX
-        else:
-            return {"ok": False, "error": f"arch: {arch}"}
+    base = 0x1000000
+    sentinel = 0x5FFFFFF0
+    IN_BUF = 0x60000000
+    OUT_BUF = 0x61000000
+    STACK = 0x70000000
 
-        for vaddr, memsz, data in segs:
-            page = (vaddr & ~0xFFF) + base
-            size = ((vaddr + memsz + 0xFFF) & ~0xFFF) - (vaddr & ~0xFFF)
+    if patterns is None:
+        patterns = [
+            ("ptr_only",    [x0_vaddr, 0, 0, 0]),
+            ("ptr_null",    [x0_vaddr, 0, 0, 0]),
+            ("ptr_out",     [x0_vaddr, OUT_BUF, 0, 0]),
+            ("ptr_len_out", [x0_vaddr, 0x100, OUT_BUF, 0]),
+            ("ptr_out_len", [x0_vaddr, OUT_BUF, 0x100, 0]),
+        ]
+
+    results = []
+    for pname, arg_vals in patterns:
+        try:
+            mu = Uc(uc_arch, uc_mode)
+            for vaddr, memsz, data in segments:
+                page = (vaddr & ~0xFFF) + base
+                size = ((vaddr + memsz + 0xFFF) & ~0xFFF) - (vaddr & ~0xFFF)
+                try:
+                    mu.mem_map(page, size)
+                    mu.mem_write(vaddr + base, data)
+                except UcError:
+                    pass
+
+            mu.mem_map(STACK, 0x100000)
+            mu.reg_write(sp_reg, STACK + 0x100000 - 0x1000)
+            mu.mem_map(IN_BUF, 0x10000)
+            mu.mem_map(OUT_BUF, 0x10000)
+
+            # Set args (x0_vaddr is in original vaddr space)
+            for i, v in enumerate(arg_vals):
+                if i >= len(regs_x): break
+                if v == x0_vaddr:
+                    mu.reg_write(regs_x[i], x0_vaddr + base)
+                else:
+                    mu.reg_write(regs_x[i], v)
+
+            # Return sentinel
+            mu.mem_map(sentinel & ~0xFFF, 0x1000)
+            spv = mu.reg_read(sp_reg)
+            mu.mem_write(spv, sentinel.to_bytes(ptr_w, "little"))
+
+            trace = []
+            def hook(uc, addr, size, ud):
+                trace.append(addr)
+                if addr == sentinel or len(trace) > 400000:
+                    uc.emu_stop()
+            mu.hook_add(hook_const, hook)
+
             try:
-                mu.mem_map(page, size); mu.mem_write(vaddr + base, data)
+                mu.emu_start(func_addr + base, sentinel,
+                             timeout=4_000_000, count=1_500_000)
             except UcError:
                 pass
 
-        STACK = 0x70000000
-        mu.mem_map(STACK, 0x100000)
-        mu.reg_write(sp, STACK + 0x100000 - 0x1000)
+            def clean(b, n=2048):
+                if not b: return b""
+                z = b.find(b"\x00")
+                return b[:z][:n] if z != -1 else b[:n]
 
-        IN, OUT = 0x60000000, 0x61000000
-        mu.mem_map(IN, 0x10000); mu.mem_map(OUT, 0x10000)
-        mu.mem_write(IN, input_bytes + b"\x00")
-        mu.reg_write(a0, IN); mu.reg_write(a1, OUT)
+            # Capture outputs
+            out_ret = b""
+            retv = mu.reg_read(ret_reg)
+            if retv and retv != sentinel and retv > 0x10000:
+                try:
+                    out_ret = clean(bytes(mu.mem_read(retv, 2048)))
+                except Exception:
+                    pass
 
-        sentinel = 0x5FFFFFF0
-        try: mu.mem_map(sentinel & ~0xFFF, 0x1000)
-        except UcError: pass
-        spv = mu.reg_read(sp)
-        width = 8 if arch in ("arm64", "x86_64") else 4
-        mu.mem_write(spv, sentinel.to_bytes(width, "little"))
+            try:
+                out_ob = clean(bytes(mu.mem_read(OUT_BUF, 2048)))
+            except Exception:
+                out_ob = b""
 
-        trace = []
-        def hook(uc, addr, size, ud):
-            trace.append(addr)
-            if addr == sentinel or len(trace) > 300000:
-                uc.emu_stop()
-        mu.hook_add(UC_HOOK_CODE, hook)
-        try:
-            mu.emu_start(base + func_addr, sentinel, timeout=5_000_000, count=2_000_000)
-        except UcError:
-            pass
+            # Check x0_vaddr memory (in-place modification)
+            try:
+                out_x0 = clean(bytes(mu.mem_read(x0_vaddr + base, 2048)))
+            except Exception:
+                out_x0 = b""
 
-        def clean(b):
-            z = b.find(b"\x00")
-            return b[:z] if z != -1 else b
+            original = read_rodata_at(rodata, x0_vaddr) or b""
 
-        out_b = clean(mu.mem_read(OUT, 0x1000))
-        in_b = clean(mu.mem_read(IN, 0x1000))
-        return {
-            "ok": True, "arch": arch, "function": func_name,
-            "func_addr": hex(func_addr), "retval": hex(mu.reg_read(ret)),
-            "output": out_b.decode("utf-8", "replace"),
-            "output_hex": out_b.hex()[:200],
-            "input_after": in_b.decode("utf-8", "replace"),
-            "trace_len": len(trace),
-        }
+            results.append({
+                "ok": True,
+                "pattern": pname,
+                "retval": hex(retv),
+                "output_ret": out_ret.decode("utf-8", "replace"),
+                "output_out_buf": out_ob.decode("utf-8", "replace"),
+                "output_x0": out_x0.decode("utf-8", "replace"),
+                "output_ret_raw": out_ret,
+                "output_out_buf_raw": out_ob,
+                "output_x0_raw": out_x0,
+                "original_cipher": original,
+                "trace_len": len(trace),
+            })
+        except Exception as e:
+            results.append({"ok": False, "pattern": pname, "error": str(e)})
+    return results
 
-# ============ FILE HELPERS ============
-def find_file(name):
-    name = safe_name(name)
-    if not name: return None
-    for d in (OUTPUTS, UPLOADS):
-        f = d / name
-        if f.exists() and f.is_file():
-            return f
-    return None
+def _extract_url_from_result(res):
+    """Return (url, plaintext) if a URL found, else (None, None)."""
+    for key in ("output_ret", "output_out_buf", "output_x0"):
+        s = res.get(key, "")
+        if not s: continue
+        m = URL_RE.search(s)
+        if m:
+            return m.group(0), s
+    return None, None
 
-def is_patched(name):
-    return (OUTPUTS / name).exists()
+# ================= TRANSFORM DETECT + RE-ENCRYPT =================
+def detect_transform(cipher: bytes, plain: bytes):
+    """Detect XOR transform between cipher and plain."""
+    n = min(len(cipher), len(plain))
+    if n < 2:
+        return {"type": "unknown"}
+    if len(cipher) == len(plain):
+        # Single-byte XOR
+        key_bytes = set(cipher[i] ^ plain[i] for i in range(n))
+        if len(key_bytes) == 1:
+            return {"type": "xor_single", "key": bytes([next(iter(key_bytes))])}
+        # Repeating XOR
+        for period in range(2, min(33, n // 2 + 1)):
+            key = bytes(cipher[i] ^ plain[i] for i in range(period))
+            ok = all(cipher[i] ^ plain[i] == key[i % period] for i in range(n))
+            if ok:
+                return {"type": "xor_repeat", "key": key, "period": period}
+        return {"type": "unknown_1to1"}
+    if len(cipher) > len(plain):
+        if len(cipher) == ((len(plain) + 2) // 3) * 4:
+            return {"type": "base64"}
+        if len(cipher) % 16 == 0 and (len(cipher) - len(plain)) in range(1, 17):
+            return {"type": "aes_pkcs7"}
+    return {"type": "unknown"}
 
-# ============ ROUTES ============
+def reencrypt_xor(new_plain: bytes, key: bytes):
+    return bytes(new_plain[i] ^ key[i % len(key)] for i in range(len(new_plain)))
+
+# ================= AUTO FIND URLS =================
+def auto_find_urls(so_path):
+    """Full pipeline: emulation-based + XOR fallback."""
+    name = os.path.basename(so_path)
+    arch = get_arch(so_path)
+    rodata = get_rodata_info(so_path)
+    disasm = get_disasm(so_path, arch)
+    xrefs = find_rodata_xrefs(disasm, arch, rodata)
+
+    results = []
+    seen = set()
+
+    # ---- Phase 1: Emulation-based ----
+    for xref in xrefs:
+        addr = xref["rodata_addr"]
+        func_addr = xref["func_addr"]
+        if addr in seen or func_addr is None:
+            continue
+
+        cipher = read_cstr_at(rodata, addr)
+        if not cipher or len(cipher) < 4:
+            continue
+
+        emu_results = emulate_function_multi(so_path, func_addr, rodata, addr)
+        for er in emu_results:
+            if not er.get("ok"):
+                continue
+            url, plaintext = _extract_url_from_result(er)
+            if not url:
+                continue
+            seen.add(addr)
+
+            # Get the exact plaintext bytes that match the URL
+            # (we need plain matching cipher length for XOR)
+            # Reconstruct: take the raw output that contained the URL
+            plain_raw = er.get("output_ret_raw") or \
+                        er.get("output_out_buf_raw") or \
+                        er.get("output_x0_raw") or b""
+            # Also try to get plaintext from the full x0 memory (may differ)
+            plain_full = read_cstr_at(rodata, addr)  # post-emulation, this may not reflect
+            # Actually get from emulation: use output_x0_raw (after emulation)
+            plain_after = er.get("output_x0_raw", b"")
+            if not plain_after or plain_after == cipher:
+                plain_after = plain_raw
+
+            transform = detect_transform(cipher, plain_after)
+            results.append({
+                "source": "emulation",
+                "rodata_vaddr": addr,
+                "func_addr": func_addr,
+                "insn_addr": xref["insn_addr"],
+                "pattern": er["pattern"],
+                "url": url,
+                "plaintext": plaintext[:500],
+                "ciphertext_hex": cipher.hex(),
+                "plaintext_hex": plain_after.hex(),
+                "transform": transform,
+                "file_offset": rodata["file_offset"] + (addr - rodata["vaddr"]),
+                "cipher_len": len(cipher),
+                "plain_len": len(plain_after),
+                "max_length": _max_length_at(rodata, addr),
+            })
+            break  # one URL per xref
+
+    # ---- Phase 2: XOR brute-force fallback on remaining .rodata strings ----
+    n = len(rodata["data"])
+    i = 0
+    while i < n:
+        if 32 <= rodata["data"][i] < 127:
+            start = i
+            while i < n and 32 <= rodata["data"][i] < 127:
+                i += 1
+            text = rodata["data"][start:i].decode("latin1")
+            addr = rodata["vaddr"] + start
+            if addr in seen or "http://" in text or "https://" in text or len(text) < 8:
+                continue
+            cipher = rodata["data"][start:i]
+            for k in range(1, 256):
+                dec = bytes(b ^ k for b in cipher)
+                dec_text = dec.decode("latin1", "ignore")
+                m = URL_RE.search(dec_text)
+                if m:
+                    seen.add(addr)
+                    results.append({
+                        "source": "xor_bruteforce",
+                        "rodata_vaddr": addr,
+                        "func_addr": None,
+                        "insn_addr": None,
+                        "pattern": "xor_single",
+                        "url": m.group(0),
+                        "plaintext": dec_text,
+                        "ciphertext_hex": cipher.hex(),
+                        "plaintext_hex": dec.hex(),
+                        "transform": {"type": "xor_single", "key": bytes([k])},
+                        "file_offset": rodata["file_offset"] + start,
+                        "cipher_len": len(cipher),
+                        "plain_len": len(dec),
+                        "max_length": _max_length_at(rodata, addr),
+                    })
+                    break
+        else:
+            i += 1
+
+    # Cache for later replacement
+    URL_CACHE[name] = {
+        "so_path": str(so_path),
+        "rodata_file_offset": rodata["file_offset"],
+        "rodata_vaddr": rodata["vaddr"],
+        "rodata_size": rodata["size"],
+        "urls": results,
+    }
+    return results
+
+def _max_length_at(rodata, vaddr):
+    """Return max writeable length at vaddr (string_len + null_padding - 1)."""
+    off = vaddr_to_section_offset(rodata, vaddr)
+    if off is None: return 0
+    data = rodata["data"]
+    n = len(data)
+    end = off
+    while end < n and data[end] != 0:
+        end += 1
+    str_len = end - off
+    pad = 0
+    while end + pad < n and data[end + pad] == 0:
+        pad += 1
+    return str_len + max(0, pad - 1)
+
+# ================= PATCH =================
+def patch_so_with_url(so_path, url_info, new_url):
+    """
+    Re-encrypt new_url with detected transform, patch .so, save to outputs.
+    Returns (ok, message, out_path)
+    """
+    transform = url_info.get("transform", {})
+    old_cipher = bytes.fromhex(url_info["ciphertext_hex"])
+    max_len = url_info["max_length"]
+    file_offset = url_info["file_offset"]
+
+    ttype = transform.get("type")
+
+    if ttype == "xor_single":
+        key = transform["key"]
+        new_plain = new_url.encode("latin1", "ignore")
+        if len(new_plain) > max_len:
+            return False, f"new URL too long ({len(new_plain)} > {max_len})", None
+        new_cipher = reencrypt_xor(new_plain, key)
+        # pad to original cipher length
+        if len(new_cipher) < len(old_cipher):
+            new_cipher = new_cipher + b"\x00" * (len(old_cipher) - len(new_cipher))
+
+    elif ttype == "xor_repeat":
+        key = transform["key"]
+        new_plain = new_url.encode("latin1", "ignore")
+        if len(new_plain) > max_len:
+            return False, f"new URL too long ({len(new_plain)} > {max_len})", None
+        new_cipher = reencrypt_xor(new_plain, key)
+        if len(new_cipher) < len(old_cipher):
+            new_cipher = new_cipher + b"\x00" * (len(old_cipher) - len(new_cipher))
+
+    elif ttype == "base64":
+        # cipher = base64(plain)
+        new_plain = new_url.encode("latin1", "ignore")
+        new_cipher = base64.b64encode(new_plain)
+        if len(new_cipher) > max_len:
+            return False, f"base64-encoded URL too long ({len(new_cipher)} > {max_len})", None
+        if len(new_cipher) < len(old_cipher):
+            new_cipher = new_cipher + b"\x00" * (len(old_cipher) - len(new_cipher))
+
+    else:
+        return False, f"unsupported transform: {ttype} (manual patch needed)", None
+
+    # Apply patch
+    data = bytearray(Path(so_path).read_bytes())
+    if file_offset + len(new_cipher) > len(data):
+        return False, "patch exceeds file size", None
+    data[file_offset:file_offset + len(new_cipher)] = new_cipher
+
+    name = os.path.basename(so_path)
+    out_path = OUTPUTS / name
+    out_path.write_bytes(data)
+    return True, "patched", str(out_path)
+
+# ================= ROUTES =================
 @app.route("/")
 def index():
     return Response(HTML, mimetype="text/html; charset=utf-8")
-
-def auth_ok():
-    if not AUTH_TOKEN: return True
-    tok = request.headers.get("X-Token") or request.args.get("token")
-    return tok == AUTH_TOKEN
 
 @app.route("/api/upload", methods=["POST"])
 def api_upload():
@@ -372,9 +648,9 @@ def api_upload():
         return jsonify({"ok": False, "error": "bad name"}), 400
     dest = UPLOADS / name
     f.save(dest)
-    # remove stale patched version if re-uploading
     patched = OUTPUTS / name
     if patched.exists(): patched.unlink()
+    URL_CACHE.pop(name, None)
     return jsonify({"ok": True, "name": name, "size": dest.stat().st_size})
 
 @app.route("/api/files")
@@ -383,119 +659,70 @@ def api_files():
     files = []
     for p in sorted(UPLOADS.glob("*")):
         if p.is_file():
-            files.append({"name": p.name, "size": p.stat().st_size,
-                          "patched": is_patched(p.name)})
+            files.append({
+                "name": p.name,
+                "size": p.stat().st_size,
+                "patched": (OUTPUTS / p.name).exists(),
+            })
     return jsonify({"files": files})
 
-@app.route("/api/rodata")
-def api_rodata():
+@app.route("/api/find_urls")
+def api_find_urls():
     if not auth_ok(): return jsonify({"ok": False}), 401
-    name = request.args.get("name", "")
+    name = safe_name(request.args.get("name", ""))
     f = find_file(name)
     if not f:
         return jsonify({"ok": False, "error": "not found"}), 404
     try:
-        info = get_rodata_info(str(f))
-        strings = extract_strings(info["data"], info["file_offset"])
-        # limit for UI
-        return jsonify({
-            "ok": True, "name": name,
-            "arch": get_arch(str(f)),
-            "patched": is_patched(name),
-            "section": {
-                "name": info["section_name"],
-                "file_offset": info["file_offset"],
-                "size": info["size"],
-                "vaddr": info["vaddr"],
-                "strings_count": len(strings),
-            },
-            "strings": strings[:800],
-            "truncated": len(strings) > 800,
-        })
+        urls = auto_find_urls(str(f))
+        return jsonify({"ok": True, "name": name, "urls": urls,
+                        "count": len(urls)})
     except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 400
+        import traceback
+        return jsonify({"ok": False, "error": str(e),
+                        "trace": traceback.format_exc()[-2000:]}), 500
 
-@app.route("/api/crack")
-def api_crack():
-    if not auth_ok(): return jsonify({"ok": False}), 401
-    name = request.args.get("name", "")
-    offset = request.args.get("offset", type=int)
-    f = find_file(name)
-    if not f or offset is None:
-        return jsonify({"ok": False, "error": "bad request"}), 400
-    try:
-        info = get_rodata_info(str(f))
-        data = info["data"]
-        # read null-terminated or up to non-printable
-        end = offset
-        while end < len(data) and 32 <= data[end] < 127:
-            end += 1
-        text = data[offset:end].decode("latin1")
-        return jsonify({"ok": True, "offset": offset, "text": text,
-                        "crack": auto_crack(text)})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 400
-
-@app.route("/api/functions")
-def api_functions():
-    if not auth_ok(): return jsonify({"ok": False}), 401
-    name = request.args.get("name", "")
-    f = find_file(name)
-    if not f:
-        return jsonify({"ok": False, "error": "not found"}), 404
-    return jsonify({"ok": True, "functions": find_decrypt_functions(str(f))})
-
-@app.route("/api/emulate", methods=["POST"])
-def api_emulate():
-    if not auth_ok(): return jsonify({"ok": False}), 401
-    j = request.get_json(force=True, silent=True) or {}
-    name = j.get("name", "")
-    func = j.get("func", "")
-    input_str = j.get("input", "")
-    f = find_file(name)
-    if not f:
-        return jsonify({"ok": False, "error": "not found"}), 404
-    if not func:
-        return jsonify({"ok": False, "error": "no function"}), 400
-    try:
-        res = emulate_decrypt(str(f), func, input_str.encode("latin1", "ignore"))
-        return jsonify(res)
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
-@app.route("/api/edit", methods=["POST"])
-def api_edit():
+@app.route("/api/replace_url", methods=["POST"])
+def api_replace_url():
     if not auth_ok(): return jsonify({"ok": False}), 401
     j = request.get_json(force=True, silent=True) or {}
     name = safe_name(j.get("name", ""))
-    offset = j.get("offset")
-    old_len = j.get("old_len")
-    has_null = j.get("has_null", True)
-    new_text = j.get("new_text", "")
+    rodata_vaddr = j.get("rodata_vaddr")
+    new_url = j.get("new_url", "").strip()
 
-    if not name or offset is None or old_len is None:
-        return jsonify({"ok": False, "error": "bad args"}), 400
+    if not name or rodata_vaddr is None or not new_url:
+        return jsonify({"ok": False, "error": "missing params"}), 400
+    if not new_url.startswith(("http://", "https://")):
+        return jsonify({"ok": False, "error": "URL must start with http:// or https://"}), 400
 
-    # use current working copy (outputs if exists else uploads)
-    src = find_file(name)
-    if not src:
-        return jsonify({"ok": False, "error": "not found"}), 404
+    cache = URL_CACHE.get(name)
+    if not cache:
+        # re-run analysis
+        f = find_file(name)
+        if not f:
+            return jsonify({"ok": False, "error": "file not found"}), 404
+        try:
+            auto_find_urls(str(f))
+            cache = URL_CACHE.get(name)
+        except Exception as e:
+            return jsonify({"ok": False, "error": f"analysis failed: {e}"}), 500
 
-    new_bytes = new_text.encode("latin1", "ignore")
-    # check against max length
-    max_len = j.get("max_length", old_len)
-    if len(new_bytes) > max_len:
-        return jsonify({"ok": False, "error":
-                        f"too long: {len(new_bytes)} bytes (max {max_len})"}), 400
+    url_info = None
+    for u in cache.get("urls", []):
+        if u["rodata_vaddr"] == rodata_vaddr:
+            url_info = u
+            break
 
-    out_path = OUTPUTS / name
-    try:
-        patch_string(str(src), int(offset), int(old_len), bool(has_null),
-                     new_bytes, str(out_path))
-        return jsonify({"ok": True, "patched_path": str(out_path),
-                        "size": out_path.stat().st_size})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 400
+    if not url_info:
+        return jsonify({"ok": False, "error": "URL entry not found; re-run find_urls"}), 404
+
+    f = find_file(name)
+    ok, msg, out_path = patch_so_with_url(str(f), url_info, new_url)
+    if not ok:
+        return jsonify({"ok": False, "error": msg}), 400
+
+    return jsonify({"ok": True, "patched": os.path.basename(out_path),
+                    "message": f"Replaced '{url_info['url']}' with '{new_url}'"})
 
 @app.route("/api/download")
 def api_download():
@@ -514,13 +741,14 @@ def api_reset():
     if not name: return jsonify({"ok": False}), 400
     p = OUTPUTS / name
     if p.exists(): p.unlink()
+    URL_CACHE.pop(name, None)
     return jsonify({"ok": True})
 
 @app.route("/api/health")
 def api_health():
-    return jsonify({"ok": True, "version": "3.0"})
+    return jsonify({"ok": True, "version": "4.0"})
 
-# ============ EMBEDDED PREMIUM MOBILE UI ============
+# ================= HTML UI =================
 HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -529,708 +757,298 @@ HTML = r"""<!DOCTYPE html>
 <meta name="theme-color" content="#070b24">
 <title>SO Decryptor Pro</title>
 <style>
-:root{
-  --bg1:#070b24; --bg2:#141b3d; --bg3:#1a1240;
-  --card:rgba(255,255,255,.045);
-  --card2:rgba(255,255,255,.075);
-  --border:rgba(255,255,255,.09);
-  --text:#e6ecff;
-  --dim:#8a95b8;
-  --cyan:#00d4ff;
-  --purple:#a855f7;
-  --green:#10b981;
-  --orange:#f59e0b;
-  --red:#ef4444;
-  --radius:16px;
-}
+:root{--bg1:#070b24;--bg2:#141b3d;--bg3:#1a1240;--card:rgba(255,255,255,.045);
+--card2:rgba(255,255,255,.075);--border:rgba(255,255,255,.09);--text:#e6ecff;
+--dim:#8a95b8;--cyan:#00d4ff;--purple:#a855f7;--green:#10b981;--orange:#f59e0b;--red:#ef4444;--radius:16px}
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-html,body{height:100%}
-body{
-  font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',sans-serif;
-  background:radial-gradient(circle at 20% 0%,var(--bg2) 0%,var(--bg1) 40%),
-             radial-gradient(circle at 100% 100%,var(--bg3) 0%,transparent 50%);
-  background-attachment:fixed;
-  color:var(--text);
-  min-height:100vh;
-  padding:0 0 90px 0;
-  -webkit-font-smoothing:antialiased;
-  overflow-x:hidden;
-}
-/* header */
-.hdr{
-  position:sticky;top:0;z-index:50;
-  padding:14px 16px 12px;
-  background:linear-gradient(180deg,rgba(7,11,36,.95) 0%,rgba(7,11,36,.75) 70%,transparent 100%);
-  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
-  display:flex;align-items:center;justify-content:space-between;
-}
-.hdr h1{
-  font-size:17px;font-weight:700;letter-spacing:.3px;
-  background:linear-gradient(135deg,var(--cyan),var(--purple));
-  -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;
-  display:flex;align-items:center;gap:6px;
-}
-.hdr .ver{
-  font-size:10px;font-weight:600;padding:3px 8px;
-  background:rgba(0,212,255,.15);color:var(--cyan);
-  border:1px solid rgba(0,212,255,.3);border-radius:20px;
-}
-/* container */
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+background:radial-gradient(circle at 20% 0%,var(--bg2) 0%,var(--bg1) 40%),
+radial-gradient(circle at 100% 100%,var(--bg3) 0%,transparent 50%);
+background-attachment:fixed;color:var(--text);min-height:100vh;padding:0 0 90px 0;
+overflow-x:hidden;-webkit-font-smoothing:antialiased}
+.hdr{position:sticky;top:0;z-index:50;padding:14px 16px 12px;
+background:linear-gradient(180deg,rgba(7,11,36,.95) 0%,rgba(7,11,36,.75) 70%,transparent 100%);
+backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+display:flex;align-items:center;justify-content:space-between}
+.hdr h1{font-size:17px;font-weight:700;background:linear-gradient(135deg,var(--cyan),var(--purple));
+-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;display:flex;align-items:center;gap:6px}
+.hdr .ver{font-size:10px;font-weight:600;padding:3px 8px;background:rgba(0,212,255,.15);
+color:var(--cyan);border:1px solid rgba(0,212,255,.3);border-radius:20px}
 .wrap{max-width:720px;margin:0 auto;padding:0 14px}
-/* card */
-.card{
-  background:var(--card);
-  border:1px solid var(--border);
-  border-radius:var(--radius);
-  padding:16px;
-  margin-bottom:14px;
-  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
-  box-shadow:0 4px 24px rgba(0,0,0,.3);
-  animation:fadeUp .35s ease;
-}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+padding:16px;margin-bottom:14px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+box-shadow:0 4px 24px rgba(0,0,0,.3);animation:fadeUp .35s ease}
 @keyframes fadeUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
-.card h2{
-  font-size:14px;font-weight:700;margin-bottom:12px;color:var(--cyan);
-  display:flex;align-items:center;gap:8px;letter-spacing:.3px;
-}
-/* buttons */
-button, .btn{
-  display:inline-flex;align-items:center;justify-content:center;gap:6px;
-  background:linear-gradient(135deg,var(--cyan) 0%,var(--purple) 100%);
-  color:#fff;border:0;
-  padding:12px 18px;border-radius:10px;
-  font-family:inherit;font-size:14px;font-weight:600;
-  cursor:pointer;min-height:44px;
-  transition:all .18s ease;
-  box-shadow:0 2px 12px rgba(0,212,255,.25);
-  flex-shrink:0;
-}
+.card h2{font-size:14px;font-weight:700;margin-bottom:12px;color:var(--cyan);
+display:flex;align-items:center;gap:8px;letter-spacing:.3px}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;
+background:linear-gradient(135deg,var(--cyan) 0%,var(--purple) 100%);color:#fff;border:0;
+padding:12px 18px;border-radius:10px;font-family:inherit;font-size:14px;font-weight:600;
+cursor:pointer;min-height:44px;transition:all .18s ease;
+box-shadow:0 2px 12px rgba(0,212,255,.25);flex-shrink:0}
 button:hover{transform:translateY(-1px);box-shadow:0 4px 20px rgba(0,212,255,.4)}
 button:active{transform:translateY(0) scale(.98)}
 button:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none}
 button.sec{background:var(--card2);box-shadow:none;border:1px solid var(--border)}
-button.sec:hover{background:rgba(255,255,255,.12);box-shadow:none}
 button.ok{background:linear-gradient(135deg,var(--green),#059669)}
 button.warn{background:linear-gradient(135deg,var(--orange),#d97706)}
 button.dngr{background:linear-gradient(135deg,var(--red),#b91c1c)}
 button.sm{padding:8px 12px;font-size:12px;min-height:36px}
-/* inputs */
-input, textarea, select{
-  width:100%;background:rgba(0,0,0,.35);
-  border:1px solid var(--border);border-radius:10px;
-  padding:12px;color:var(--text);
-  font-family:inherit;font-size:14px;
-  min-height:44px;outline:none;
-  transition:border-color .15s;
-}
-input:focus,textarea:focus,select:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,212,255,.15)}
-textarea{min-height:120px;font-family:ui-monospace,'Courier New',monospace;font-size:13px;resize:vertical}
-.mono{font-family:ui-monospace,'Courier New',monospace}
-/* file input */
-.upload-zone{
-  display:flex;flex-direction:column;gap:10px;align-items:stretch;
-}
-.upload-zone input[type=file]{padding:10px}
-/* file rows */
-.frow{
-  display:flex;align-items:center;justify-content:space-between;gap:10px;
-  padding:12px;border-radius:10px;
-  background:var(--card2);border:1px solid var(--border);
-  margin-bottom:8px;transition:all .15s;
-}
-.frow:active{transform:scale(.99)}
+input,textarea,select{width:100%;background:rgba(0,0,0,.35);border:1px solid var(--border);
+border-radius:10px;padding:12px;color:var(--text);font-family:inherit;font-size:14px;
+min-height:44px;outline:none;transition:border-color .15s}
+input:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,212,255,.15)}
+.frow{display:flex;align-items:center;justify-content:space-between;gap:10px;
+padding:12px;border-radius:10px;background:var(--card2);border:1px solid var(--border);margin-bottom:8px}
 .frow .fname{font-weight:600;font-size:13px;word-break:break-all}
 .frow .meta{font-size:11px;color:var(--dim);margin-top:2px}
 .badge{display:inline-block;padding:2px 8px;border-radius:20px;font-size:10px;font-weight:700;letter-spacing:.3px;text-transform:uppercase}
 .b-patch{background:rgba(16,185,129,.2);color:var(--green);border:1px solid rgba(16,185,129,.4)}
 .b-orig{background:rgba(138,149,184,.15);color:var(--dim);border:1px solid rgba(138,149,184,.3)}
-/* info grid */
+.url-card{background:rgba(0,212,255,.06);border:1px solid rgba(0,212,255,.3);
+border-radius:12px;padding:14px;margin-bottom:10px}
+.url-card .url-line{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.url-card .url-text{font-family:ui-monospace,'Courier New',monospace;font-size:13px;
+color:var(--green);word-break:break-all;font-weight:600;flex:1}
+.url-card .meta{font-size:10px;color:var(--dim);margin-bottom:8px;font-family:ui-monospace,monospace}
+.url-card .replace-row{display:flex;gap:8px;align-items:center;margin-top:8px}
+.url-card .replace-row input{flex:1;font-size:12px;padding:8px 10px;min-height:38px;font-family:ui-monospace,monospace}
+.tag{display:inline-block;padding:2px 8px;border-radius:12px;font-size:10px;font-weight:600;
+background:rgba(168,85,247,.2);color:var(--purple);border:1px solid rgba(168,85,247,.3);margin-right:4px}
+.tag.xor{background:rgba(245,158,11,.2);color:var(--orange);border-color:rgba(245,158,11,.3)}
+.tag.emu{background:rgba(16,185,129,.2);color:var(--green);border-color:rgba(16,185,129,.3)}
+.tag.bf{background:rgba(239,68,68,.2);color:var(--red);border-color:rgba(239,68,68,.3)}
 .kv{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
 .kv .item{background:rgba(0,0,0,.25);padding:10px;border-radius:8px;border:1px solid var(--border)}
 .kv .k{font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:.5px;margin-bottom:2px}
-.kv .v{font-size:13px;font-weight:600;color:var(--text);word-break:break-all}
-/* string list */
-.slist{display:flex;flex-direction:column;gap:6px}
-.srow{
-  background:rgba(0,0,0,.22);border:1px solid var(--border);
-  border-radius:10px;padding:10px 12px;cursor:pointer;
-  transition:all .15s;
-}
-.srow:active{transform:scale(.99);background:rgba(0,212,255,.08)}
-.srow .she{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.srow .stext{
-  font-family:ui-monospace,'Courier New',monospace;
-  font-size:12px;color:var(--text);
-  word-break:break-all;
-  max-height:2.8em;overflow:hidden;
-  line-height:1.4;
-}
-.srow .soff{font-size:10px;color:var(--dim);flex-shrink:0}
-.srow .smeta{font-size:10px;color:var(--dim);margin-top:4px;display:flex;gap:8px;flex-wrap:wrap}
-.srow.expanded .stext{max-height:none}
-.srow.expanded{background:rgba(0,212,255,.06);border-color:rgba(0,212,255,.35)}
-/* crack results */
-.cracks{margin-top:10px;padding-top:10px;border-top:1px solid var(--border)}
-.crack-item{
-  background:rgba(0,0,0,.35);border-radius:8px;padding:8px 10px;
-  margin-bottom:6px;border-left:3px solid var(--cyan);
-}
-.crack-item .method{font-size:10px;color:var(--cyan);font-weight:700;text-transform:uppercase;letter-spacing:.4px}
-.crack-item .score{font-size:10px;color:var(--dim);float:right}
-.crack-item .ctext{
-  font-family:ui-monospace,'Courier New',monospace;
-  font-size:12px;margin-top:4px;color:var(--green);
-  word-break:break-all;
-}
-.crack-item .actions{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap}
-/* modal */
-.modal{
-  position:fixed;inset:0;background:rgba(0,0,0,.75);
-  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
-  z-index:200;display:flex;align-items:flex-end;justify-content:center;
-  animation:fadeIn .2s;
-}
-@keyframes fadeIn{from{opacity:0}to{opacity:1}}
-.modal.hidden{display:none}
-.modal-content{
-  background:linear-gradient(180deg,#151c42 0%,#0b1030 100%);
-  border:1px solid var(--border);border-radius:20px 20px 0 0;
-  width:100%;max-width:720px;max-height:88vh;
-  display:flex;flex-direction:column;
-  animation:slideUp .25s ease;
-  box-shadow:0 -8px 40px rgba(0,0,0,.5);
-}
-@keyframes slideUp{from{transform:translateY(100%)}to{transform:translateY(0)}}
-@media(min-width:700px){
-  .modal{align-items:center}
-  .modal-content{border-radius:20px;max-height:80vh}
-}
-.modal-header{
-  display:flex;align-items:center;justify-content:space-between;
-  padding:16px 18px;border-bottom:1px solid var(--border);
-  flex-shrink:0;
-}
-.modal-header h3{font-size:15px;font-weight:700;color:var(--cyan)}
-.modal-body{padding:18px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch}
-.modal-footer{
-  padding:14px 18px;border-top:1px solid var(--border);
-  display:flex;gap:10px;justify-content:flex-end;flex-shrink:0;
-  background:rgba(0,0,0,.25);
-}
-.close{
-  background:transparent;color:var(--dim);font-size:24px;
-  width:36px;height:36px;padding:0;min-height:36px;box-shadow:none;
-  border-radius:8px;
-}
-.close:hover{background:rgba(255,255,255,.1);color:var(--text);box-shadow:none}
-/* toast */
-.toast{
-  position:fixed;bottom:100px;left:50%;transform:translateX(-50%);
-  background:rgba(0,0,0,.9);border:1px solid var(--border);
-  padding:12px 20px;border-radius:12px;font-size:13px;font-weight:600;
-  z-index:300;box-shadow:0 4px 24px rgba(0,0,0,.5);
-  animation:toastIn .25s ease;
-  max-width:90vw;text-align:center;
-}
+.kv .v{font-size:13px;font-weight:600;word-break:break-all}
+.toast{position:fixed;bottom:100px;left:50%;transform:translateX(-50%);
+background:rgba(0,0,0,.9);border:1px solid var(--border);padding:12px 20px;
+border-radius:12px;font-size:13px;font-weight:600;z-index:300;
+box-shadow:0 4px 24px rgba(0,0,0,.5);animation:toastIn .25s ease;max-width:90vw;text-align:center}
 @keyframes toastIn{from{opacity:0;transform:translate(-50%,20px)}to{opacity:1;transform:translate(-50%,0)}}
 .toast.ok{border-color:var(--green);color:var(--green)}
 .toast.err{border-color:var(--red);color:var(--red)}
 .toast.hidden{display:none}
-/* bottom nav */
-.bnav{
-  position:fixed;bottom:0;left:0;right:0;z-index:40;
-  background:linear-gradient(180deg,rgba(7,11,36,.85) 0%,rgba(7,11,36,.98) 100%);
-  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
-  border-top:1px solid var(--border);
-  display:flex;justify-content:space-around;
-  padding:8px 0 max(8px,env(safe-area-inset-bottom));
-}
-.bnav button{
-  background:transparent;color:var(--dim);
-  border-radius:10px;padding:6px 10px;min-height:56px;
-  flex-direction:column;gap:2px;
-  font-size:10px;font-weight:600;letter-spacing:.3px;
-  box-shadow:none;flex:1;max-width:90px;
-}
+.bnav{position:fixed;bottom:0;left:0;right:0;z-index:40;
+background:linear-gradient(180deg,rgba(7,11,36,.85) 0%,rgba(7,11,36,.98) 100%);
+backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+border-top:1px solid var(--border);display:flex;justify-content:space-around;
+padding:8px 0 max(8px,env(safe-area-inset-bottom))}
+.bnav button{background:transparent;color:var(--dim);border-radius:10px;padding:6px 10px;
+min-height:56px;flex-direction:column;gap:2px;font-size:10px;font-weight:600;
+letter-spacing:.3px;box-shadow:none;flex:1;max-width:90px}
 .bnav button.active{color:var(--cyan);box-shadow:none}
 .bnav button .ico{font-size:18px;line-height:1}
-/* misc */
-.spinner{
-  display:inline-block;width:14px;height:14px;
-  border:2px solid rgba(255,255,255,.2);border-top-color:var(--cyan);
-  border-radius:50%;animation:spin .7s linear infinite;
-}
+.spinner{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.2);
+border-top-color:var(--cyan);border-radius:50%;animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .hidden{display:none!important}
-.center{text-align:center}
-.mt{margin-top:12px}
-.dim{color:var(--dim);font-size:12px}
-.danger-note{color:var(--red);font-size:11px;margin-top:6px}
-.warn-note{color:var(--orange);font-size:11px;margin-top:6px}
+.center{text-align:center}.mt{margin-top:12px}.dim{color:var(--dim);font-size:12px}
 .empty{text-align:center;color:var(--dim);padding:24px;font-size:13px}
 code{background:rgba(0,0,0,.35);padding:2px 6px;border-radius:4px;font-size:11px;font-family:ui-monospace,monospace}
-.copy{
-  background:var(--card2);color:var(--dim);
-  padding:4px 8px;font-size:10px;min-height:24px;border-radius:6px;box-shadow:none;
-}
+.copy{background:var(--card2);color:var(--dim);padding:4px 8px;font-size:10px;min-height:24px;border-radius:6px;box-shadow:none}
 .copy:hover{background:rgba(0,212,255,.2);color:var(--cyan);box-shadow:none}
 </style>
 </head>
 <body>
-
 <header class="hdr">
   <h1>🔥 SO Decryptor Pro</h1>
-  <span class="ver">v3.0</span>
+  <span class="ver">v4.0</span>
 </header>
-
 <div class="wrap">
 
-  <!-- UPLOAD -->
   <div class="card">
     <h2>📤 Upload .so File</h2>
-    <div class="upload-zone">
-      <input type="file" id="fileInput" accept=".so">
-      <button onclick="upload()">⬆ Upload</button>
-    </div>
+    <input type="file" id="fileInput" accept=".so">
+    <button onclick="upload()" style="width:100%;margin-top:10px;">⬆ Upload</button>
   </div>
 
-  <!-- FILES -->
   <div class="card">
     <h2>📁 Files</h2>
-    <div id="fileList" class="slist"></div>
+    <div id="fileList"></div>
   </div>
 
-  <!-- RODATA -->
-  <div class="card hidden" id="rodataCard">
-    <h2>🎯 .rodata Section</h2>
-    <div id="rodataInfo"></div>
-    <div class="kv" id="rodataKv"></div>
-    <div style="margin-bottom:10px;">
-      <input type="text" id="searchInput" placeholder="🔎 filter strings..." oninput="filterStrings()">
-    </div>
-    <div id="stringList" class="slist"></div>
-  </div>
-
-  <!-- DECRYPT FUNCTIONS -->
-  <div class="card hidden" id="funcCard">
-    <h2>⚡ Decrypt Functions (Unicorn)</h2>
-    <div id="funcList" class="slist"></div>
-  </div>
-
-  <!-- EMULATE -->
-  <div class="card hidden" id="emuCard">
-    <h2>🚀 Emulate Decrypt Function</h2>
-    <div id="emuForm"></div>
+  <div class="card hidden" id="urlsCard">
+    <h2>🎯 Found URLs <span id="urlCount" class="tag" style="margin-left:auto;"></span></h2>
+    <div id="urlsInfo"></div>
+    <div id="urlsList"></div>
+    <button onclick="findUrls()" class="sec mt" style="width:100%;">🔄 Re-scan</button>
   </div>
 
 </div>
 
-<!-- bottom nav -->
 <nav class="bnav">
   <button onclick="scrollTo(0,0)" class="active"><span class="ico">📤</span>Upload</button>
   <button onclick="refreshFiles()"><span class="ico">📁</span>Files</button>
-  <button onclick="showRodata()"><span class="ico">🎯</span>.rodata</button>
-  <button onclick="showFuncs()"><span class="ico">⚡</span>Decrypt</button>
+  <button onclick="scanCurrent()"><span class="ico">🔍</span>Scan</button>
+  <button onclick="downloadCurrent()"><span class="ico">⬇</span>Download</button>
 </nav>
 
-<!-- modal -->
-<div class="modal hidden" id="editModal">
-  <div class="modal-content">
-    <div class="modal-header">
-      <h3 id="modalTitle">Edit String</h3>
-      <button class="close" onclick="closeModal()">×</button>
-    </div>
-    <div class="modal-body" id="modalBody"></div>
-    <div class="modal-footer">
-      <button class="sec" onclick="closeModal()">Cancel</button>
-      <button class="ok" onclick="saveEdit()">💾 Save & Patch</button>
-    </div>
-  </div>
-</div>
-
-<!-- toast -->
 <div class="toast hidden" id="toast"></div>
 
 <script>
 let TOKEN = localStorage.getItem('sd_token') || '';
 let currentFile = null;
-let rodataData = null;
-let currentEdit = null;
+let lastUrls = [];
 
-function authHeaders() {
-  return TOKEN ? {'X-Token': TOKEN} : {};
-}
+function authHeaders(){return TOKEN?{'X-Token':TOKEN}:{};}
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function escapeAttr(s){return escapeHtml(s);}
 
-function toast(msg, kind='ok') {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.className = 'toast ' + kind;
+function toast(msg, kind='ok'){
+  const t=document.getElementById('toast');
+  t.textContent=msg;t.className='toast '+kind;
   clearTimeout(t._tm);
-  t._tm = setTimeout(() => t.className = 'toast hidden', 2800);
+  t._tm=setTimeout(()=>t.className='toast hidden',3000);
 }
 
-async function api(path, opts={}) {
-  const r = await fetch(path, {headers: {...authHeaders(), ...(opts.headers||{})}, ...opts});
-  const j = await r.json().catch(() => ({ok:false, error:'invalid response'}));
-  return j;
+async function api(path, opts={}){
+  const r=await fetch(path,{headers:{...authHeaders(),...(opts.headers||{})},...opts});
+  return r.json().catch(()=>({ok:false,error:'invalid response'}));
 }
 
-// ============ UPLOAD ============
-async function upload() {
-  const f = document.getElementById('fileInput').files[0];
-  if (!f) return toast('Pick a file first', 'err');
-  const fd = new FormData();
-  fd.append('file', f);
-  toast('Uploading...', 'ok');
-  const r = await fetch('/api/upload', {method:'POST', body: fd, headers: authHeaders()});
-  const j = await r.json();
-  if (j.ok) {
-    toast('✅ Uploaded: ' + j.name);
-    document.getElementById('fileInput').value = '';
-    refreshFiles();
-  } else {
-    toast('❌ ' + j.error, 'err');
-  }
+async function upload(){
+  const f=document.getElementById('fileInput').files[0];
+  if(!f) return toast('Pick a file first','err');
+  const fd=new FormData();fd.append('file',f);
+  toast('Uploading...');
+  const r=await fetch('/api/upload',{method:'POST',body:fd,headers:authHeaders()});
+  const j=await r.json();
+  if(j.ok){toast('✅ Uploaded: '+j.name);document.getElementById('fileInput').value='';refreshFiles();}
+  else toast('❌ '+j.error,'err');
 }
 
-// ============ FILES ============
-async function refreshFiles() {
-  const j = await api('/api/files');
-  const div = document.getElementById('fileList');
-  div.innerHTML = '';
-  if (!j.files || j.files.length === 0) {
-    div.innerHTML = '<div class="empty">No files yet. Upload a .so</div>';
+async function refreshFiles(){
+  const j=await api('/api/files');
+  const div=document.getElementById('fileList');
+  div.innerHTML='';
+  if(!j.files||j.files.length===0){
+    div.innerHTML='<div class="empty">No files yet. Upload a .so</div>';
     return;
   }
-  j.files.forEach(f => {
-    const row = document.createElement('div');
-    row.className = 'frow';
-    row.innerHTML = `
+  j.files.forEach(f=>{
+    const row=document.createElement('div');
+    row.className='frow';
+    row.innerHTML=`
       <div style="min-width:0;flex:1;">
         <div class="fname">${escapeHtml(f.name)}</div>
-        <div class="meta">
-          ${f.size.toLocaleString()} bytes
-          ${f.patched ? '<span class="badge b-patch">patched</span>'
-                      : '<span class="badge b-orig">original</span>'}
+        <div class="meta">${f.size.toLocaleString()} bytes
+          ${f.patched?'<span class="badge b-patch">patched</span>':'<span class="badge b-orig">original</span>'}
         </div>
       </div>
       <div style="display:flex;gap:6px;flex-shrink:0;">
-        <button class="sm ok" onclick="selectFile('${escapeAttr(f.name)}')">Open</button>
-      </div>
-    `;
+        <button class="sm ok" onclick="selectFile('${escapeAttr(f.name)}')">Scan</button>
+      </div>`;
     div.appendChild(row);
   });
 }
 
-function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function escapeAttr(s){return escapeHtml(s)}
-
-// ============ SELECT FILE ============
-async function selectFile(name) {
-  currentFile = name;
-  toast('Loading ' + name + '...');
-  await showRodata();
+async function selectFile(name){
+  currentFile=name;
+  toast('Analyzing '+name+'...');
+  await findUrls();
 }
 
-async function showRodata() {
-  if (!currentFile) return toast('Select a file first', 'err');
-  const j = await api('/api/rodata?name=' + encodeURIComponent(currentFile));
-  if (!j.ok) return toast('❌ ' + j.error, 'err');
-  rodataData = j;
-
-  document.getElementById('rodataCard').classList.remove('hidden');
-  document.getElementById('rodataKv').innerHTML = `
-    <div class="item"><div class="k">File</div><div class="v">${escapeHtml(j.name)}</div></div>
-    <div class="item"><div class="k">Arch</div><div class="v">${j.arch}</div></div>
-    <div class="item"><div class="k">Section</div><div class="v">${j.section.name}</div></div>
-    <div class="item"><div class="k">Size</div><div class="v">${j.section.size.toLocaleString()} B</div></div>
-    <div class="item"><div class="k">File offset</div><div class="v mono">0x${j.section.file_offset.toString(16)}</div></div>
-    <div class="item"><div class="k">Vaddr</div><div class="v mono">0x${j.section.vaddr.toString(16)}</div></div>
-    <div class="item"><div class="k">Strings</div><div class="v">${j.section.strings_count}</div></div>
-    <div class="item"><div class="k">Status</div><div class="v">${j.patched ? '✅ Patched' : '📄 Original'}</div></div>
-  `;
-
-  renderStrings(j.strings);
-  document.getElementById('rodataCard').scrollIntoView({behavior:'smooth', block:'start'});
-
-  // also load decrypt functions
-  loadFunctions();
+async function scanCurrent(){
+  if(!currentFile) return toast('Select a file first','err');
+  await findUrls();
 }
 
-function renderStrings(strings) {
-  const div = document.getElementById('stringList');
-  div.innerHTML = '';
-  if (!strings || strings.length === 0) {
-    div.innerHTML = '<div class="empty">No printable strings found in .rodata</div>';
+async function findUrls(){
+  if(!currentFile) return toast('Select a file first','err');
+  const card=document.getElementById('urlsCard');
+  card.classList.remove('hidden');
+  document.getElementById('urlsInfo').innerHTML='<div class="dim"><span class="spinner"></span> Scanning .rodata + emulating decrypt routines...</div>';
+  document.getElementById('urlsList').innerHTML='';
+  const j=await api('/api/find_urls?name='+encodeURIComponent(currentFile));
+  if(!j.ok){
+    document.getElementById('urlsInfo').innerHTML='<div style="color:var(--red)">❌ '+escapeHtml(j.error)+'</div>';
     return;
   }
-  strings.forEach((s, idx) => {
-    const row = document.createElement('div');
-    row.className = 'srow';
-    row.dataset.idx = idx;
-    row.dataset.text = s.text;
-    row.innerHTML = `
-      <div class="she">
-        <div class="stext">${escapeHtml(s.text)}</div>
-        <div class="soff">0x${s.section_offset.toString(16)}</div>
+  lastUrls=j.urls;
+  document.getElementById('urlCount').textContent=j.count+' URLs';
+  document.getElementById('urlsInfo').innerHTML=`
+    <div class="kv">
+      <div class="item"><div class="k">File</div><div class="v">${escapeHtml(currentFile)}</div></div>
+      <div class="item"><div class="k">URLs found</div><div class="v">${j.count}</div></div>
+    </div>`;
+  if(j.count===0){
+    document.getElementById('urlsList').innerHTML='<div class="empty">No URLs decrypted. Tool tried: adrp+add+bl xref → Unicorn emulation → XOR brute-force. If file uses AES/obfuscated key, manual analysis needed.</div>';
+    return;
+  }
+  renderUrls();
+  card.scrollIntoView({behavior:'smooth',block:'start'});
+}
+
+function renderUrls(){
+  const div=document.getElementById('urlsList');
+  div.innerHTML='';
+  lastUrls.forEach((u,i)=>{
+    const card=document.createElement('div');
+    card.className='url-card';
+    const ttype=u.transform?.type||'unknown';
+    let tagCls=ttype.includes('xor')?'xor':'';
+    let sourceCls=u.source==='emulation'?'emu':'bf';
+    let transformLabel=ttype;
+    if(ttype==='xor_single') transformLabel='XOR single (0x'+u.transform.key.toString()+'... key '+u.transform.key+' bytes)';
+    if(ttype==='xor_repeat') transformLabel='XOR repeat (key len '+u.transform.period+')';
+    card.innerHTML=`
+      <div class="url-line">
+        <div class="url-text">${escapeHtml(u.url)}</div>
+        <button class="copy" onclick="copyText('${escapeAttr(u.url).replace(/'/g,"\\'")}')">📋</button>
       </div>
-      <div class="smeta">
-        <span>len ${s.length}</span>
-        <span>max ${s.max_length}</span>
-        <span>@0x${s.file_offset.toString(16)}</span>
+      <div class="meta">
+        <span class="tag ${sourceCls}">${u.source==='emulation'?'Unicorn':'XOR-bf'}</span>
+        <span class="tag ${tagCls}">${escapeHtml(transformLabel)}</span>
+        <span>vaddr 0x${u.rodata_vaddr.toString(16)} · file+0x${u.file_offset.toString(16)} · len ${u.cipher_len}/${u.max_length}</span>
+      </div>
+      <div class="replace-row">
+        <input id="newurl${i}" type="text" placeholder="new URL (https://...) — max ${u.max_length - 1} chars">
+        <button class="sm ok" onclick="doReplace(${i})">💾 Replace</button>
       </div>
     `;
-    row.onclick = () => toggleString(row, s);
-    div.appendChild(row);
+    div.appendChild(card);
   });
 }
 
-function filterStrings() {
-  const q = document.getElementById('searchInput').value.toLowerCase();
-  document.querySelectorAll('#stringList .srow').forEach(row => {
-    const txt = (row.dataset.text || '').toLowerCase();
-    row.style.display = (!q || txt.includes(q)) ? '' : 'none';
-  });
-}
-
-async function toggleString(row, s) {
-  if (row.classList.contains('expanded')) {
-    row.classList.remove('expanded');
-    const exp = row.querySelector('.cracks');
-    if (exp) exp.remove();
-    return;
-  }
-  row.classList.add('expanded');
-  const cracksDiv = document.createElement('div');
-  cracksDiv.className = 'cracks';
-  cracksDiv.innerHTML = '<div class="dim"><span class="spinner"></span> Analyzing...</div>';
-  row.appendChild(cracksDiv);
-
-  const j = await api(`/api/crack?name=${encodeURIComponent(currentFile)}&offset=${s.section_offset}`);
-  if (!j.ok) {
-    cracksDiv.innerHTML = `<div class="dim">Error: ${j.error}</div>`;
-    return;
-  }
-  const c = j.crack;
-  let html = '';
-  if (c.candidates.length === 0) {
-    html += '<div class="dim">No easy auto-crack. Try Unicorn emulation.</div>';
-  } else {
-    c.candidates.forEach(cand => {
-      html += `
-        <div class="crack-item">
-          <span class="method">${escapeHtml(cand.method)}</span>
-          <span class="score">score ${cand.score}</span>
-          <div class="ctext">${escapeHtml(cand.text)}</div>
-          <div class="actions">
-            <button class="copy" onclick="copyText('${escapeAttr(cand.text).replace(/'/g,"\\'")}')">📋 Copy</button>
-            <button class="copy" onclick="useCracked('${escapeAttr(cand.text).replace(/'/g,"\\'")}')">→ Use as edit</button>
-          </div>
-        </div>
-      `;
-    });
-  }
-  html += `
-    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
-      <button class="sm ok" onclick="openEdit(${s.section_offset}, ${s.length}, ${s.has_null})">✏️ Edit manually</button>
-      <button class="sm sec" onclick="emulateWithInput(${s.section_offset})">⚡ Emulate decrypt</button>
-    </div>
-  `;
-  cracksDiv.innerHTML = html;
-}
-
-function copyText(t) {
+function copyText(t){
   navigator.clipboard?.writeText(t).then(()=>toast('📋 Copied')).catch(()=>toast('Copy failed','err'));
 }
 
-function useCracked(t) {
-  // find the currently expanded string info
-  const s = findStringByIndex(document.querySelector('.srow.expanded')?.dataset.idx);
-  if (!s) return toast('Select a string first', 'err');
-  openEdit(s.section_offset, s.length, s.has_null, t);
-}
-
-function findStringByIndex(idx) {
-  if (!rodataData || idx === undefined) return null;
-  return rodataData.strings[parseInt(idx)];
-}
-
-// ============ EDIT ============
-function openEdit(offset, oldLen, hasNull, prefill='') {
-  const s = rodataData.strings.find(x => x.section_offset === offset);
-  if (!s) return toast('String not found', 'err');
-  currentEdit = s;
-
-  document.getElementById('modalTitle').textContent = 'Edit string @ 0x' + offset.toString(16);
-  document.getElementById('modalBody').innerHTML = `
-    <div class="kv">
-      <div class="item"><div class="k">Original length</div><div class="v">${s.length} bytes</div></div>
-      <div class="item"><div class="k">Max length</div><div class="v">${s.max_length} bytes</div></div>
-    </div>
-    <div class="dim" style="margin-bottom:8px;">
-      Original: <code style="word-break:break-all">${escapeHtml(s.text.slice(0,200))}</code>
-    </div>
-    <div class="dim" style="margin-bottom:6px;">New text (max ${s.max_length} bytes):</div>
-    <textarea id="editText" oninput="updateEditLen()">${escapeHtml(prefill || s.text)}</textarea>
-    <div id="editLenInfo" class="dim mt"></div>
-    <div class="warn-note">⚠ If new text is longer than original, it will extend into null padding (if available). Otherwise it will error.</div>
-  `;
-  document.getElementById('editModal').classList.remove('hidden');
-  updateEditLen();
-}
-
-function updateEditLen() {
-  if (!currentEdit) return;
-  const v = document.getElementById('editText').value;
-  const len = new TextEncoder().encode(v).length;
-  const max = currentEdit.max_length;
-  const info = document.getElementById('editLenInfo');
-  let color = 'var(--green)', msg = `✅ ${len} / ${max} bytes`;
-  if (len > max) { color = 'var(--red)'; msg = `❌ ${len} / ${max} bytes — TOO LONG`; }
-  else if (len > currentEdit.length) { color = 'var(--orange)'; msg = `⚠ ${len} / ${max} bytes (extends into padding)`; }
-  info.style.color = color;
-  info.textContent = msg;
-}
-
-function closeModal() {
-  document.getElementById('editModal').classList.add('hidden');
-  currentEdit = null;
-}
-
-async function saveEdit() {
-  if (!currentEdit) return;
-  const newText = document.getElementById('editText').value;
-  const body = {
-    name: currentFile,
-    offset: currentEdit.file_offset,
-    old_len: currentEdit.length,
-    max_length: currentEdit.max_length,
-    has_null: currentEdit.has_null,
-    new_text: newText,
-  };
-  const r = await fetch('/api/edit', {
+async function doReplace(idx){
+  const input=document.getElementById('newurl'+idx);
+  const newUrl=input.value.trim();
+  if(!newUrl) return toast('Enter new URL','err');
+  if(!/^https?:\/\//.test(newUrl)) return toast('URL must start with http(s)://','err');
+  const u=lastUrls[idx];
+  toast('Patching...');
+  const r=await fetch('/api/replace_url',{
     method:'POST',
-    headers: {...authHeaders(), 'Content-Type':'application/json'},
-    body: JSON.stringify(body),
+    headers:{...authHeaders(),'Content-Type':'application/json'},
+    body:JSON.stringify({name:currentFile,rodata_vaddr:u.rodata_vaddr,new_url:newUrl}),
   });
-  const j = await r.json();
-  if (!j.ok) return toast('❌ ' + j.error, 'err');
-
-  toast('✅ Patched! Downloading...');
-  closeModal();
-  refreshFiles();
-  // auto-download patched .so
-  setTimeout(() => {
-    window.location = '/api/download?name=' + encodeURIComponent(currentFile) +
-                     (TOKEN ? '&token=' + encodeURIComponent(TOKEN) : '');
-  }, 400);
+  const j=await r.json();
+  if(!j.ok){toast('❌ '+j.error,'err');return;}
+  toast('✅ '+j.message);
+  setTimeout(()=>downloadCurrent(),300);
 }
 
-// ============ FUNCTIONS / EMULATE ============
-async function showFuncs() {
-  if (!currentFile) return toast('Select a file first', 'err');
-  await loadFunctions();
-  document.getElementById('funcCard').scrollIntoView({behavior:'smooth'});
+function downloadCurrent(){
+  if(!currentFile) return toast('Select a file first','err');
+  window.location='/api/download?name='+encodeURIComponent(currentFile)+
+    (TOKEN?'&token='+encodeURIComponent(TOKEN):'');
 }
 
-async function loadFunctions() {
-  if (!currentFile) return;
-  const j = await api('/api/functions?name=' + encodeURIComponent(currentFile));
-  const div = document.getElementById('funcList');
-  div.innerHTML = '';
-  if (!j.ok || !j.functions || j.functions.length === 0) {
-    div.innerHTML = '<div class="empty">No decrypt functions auto-detected. Try editing manually.</div>';
-    document.getElementById('funcCard').classList.remove('hidden');
-    return;
-  }
-  j.functions.forEach(fn => {
-    const row = document.createElement('div');
-    row.className = 'frow';
-    row.innerHTML = `
-      <div style="min-width:0;flex:1;">
-        <div class="fname mono" style="font-size:12px;">${escapeHtml(fn)}</div>
-      </div>
-      <button class="sm ok" onclick="emulatePick('${escapeAttr(fn)}')">⚡ Run</button>
-    `;
-    div.appendChild(row);
-  });
-  document.getElementById('funcCard').classList.remove('hidden');
-}
-
-function emulatePick(funcName) {
-  document.getElementById('emuCard').classList.remove('hidden');
-  document.getElementById('emuForm').innerHTML = `
-    <div class="kv">
-      <div class="item"><div class="k">Function</div><div class="v mono" style="font-size:11px;">${escapeHtml(funcName)}</div></div>
-    </div>
-    <div class="dim" style="margin-bottom:6px;">Input string (encrypted) — copy from .rodata string above, or paste:</div>
-    <textarea id="emuInput" placeholder="paste encrypted string here"></textarea>
-    <button class="ok mt" onclick="runEmulate('${escapeAttr(funcName)}')">🚀 Emulate</button>
-    <div id="emuResult" class="mt"></div>
-  `;
-  document.getElementById('emuCard').scrollIntoView({behavior:'smooth'});
-}
-
-function emulateWithInput(offset) {
-  const s = rodataData.strings.find(x => x.section_offset === offset);
-  if (!s) return;
-  // auto-select first decrypt function if any
-  api('/api/functions?name=' + encodeURIComponent(currentFile)).then(j => {
-    if (!j.ok || !j.functions || j.functions.length === 0) {
-      return toast('No decrypt functions found', 'err');
-    }
-    emulatePick(j.functions[0]);
-    setTimeout(() => {
-      const inp = document.getElementById('emuInput');
-      if (inp) inp.value = s.text;
-    }, 100);
-  });
-}
-
-async function runEmulate(funcName) {
-  const input = document.getElementById('emuInput').value;
-  const res = document.getElementById('emuResult');
-  res.innerHTML = '<div class="dim"><span class="spinner"></span> Emulating...</div>';
-  const r = await fetch('/api/emulate', {
-    method:'POST',
-    headers:{...authHeaders(), 'Content-Type':'application/json'},
-    body: JSON.stringify({name: currentFile, func: funcName, input: input}),
-  });
-  const j = await r.json();
-  if (!j.ok) {
-    res.innerHTML = `<div class="danger-note">❌ ${escapeHtml(j.error)}</div>`;
-    return;
-  }
-  res.innerHTML = `
-    <div class="kv">
-      <div class="item"><div class="k">Arch</div><div class="v">${j.arch}</div></div>
-      <div class="item"><div class="k">Return</div><div class="v mono">${j.retval}</div></div>
-    </div>
-    <div class="dim" style="margin-bottom:4px;">Output (retval):</div>
-    <div class="crack-item" style="border-left-color:var(--green)">
-      <div class="ctext">${escapeHtml(j.output || '(empty)')}</div>
-      <div class="actions">
-        <button class="copy" onclick="copyText('${escapeAttr(j.output||'').replace(/'/g,"\\'")}')">📋 Copy</button>
-      </div>
-    </div>
-    <div class="dim" style="margin-top:8px;">Input after (in-place):</div>
-    <div class="crack-item" style="border-left-color:var(--cyan)">
-      <div class="ctext">${escapeHtml(j.input_after || '(empty)')}</div>
-    </div>
-    <div class="dim" style="margin-top:6px;">Trace length: ${j.trace_len}</div>
-  `;
-}
-
-// ============ INIT ============
 refreshFiles();
 </script>
 </body>
 </html>
 """
 
-# ============ ENTRY ============
+# ================= ENTRY =================
 if __name__ == "__main__":
-    print(f"🔥 SO Decryptor Pro v3")
+    print(f"🔥 SO Decryptor Pro v4")
     print(f"   → http://{HOST}:{PORT}")
     print(f"   → workspace: {WORK}")
     print(f"   → auth: {'ENABLED' if AUTH_TOKEN else 'disabled'}")
